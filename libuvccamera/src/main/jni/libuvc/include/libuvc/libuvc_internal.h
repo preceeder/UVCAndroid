@@ -265,7 +265,7 @@ typedef struct uvc_device_info {
  * ENOMEM (errno=12). See https://github.com/libuvc/libuvc/issues/299
  * Keep concurrent transfers in the same range as macOS instead of 100.
  */
-#define LIBUVC_NUM_TRANSFER_BUFS 16
+#define LIBUVC_NUM_TRANSFER_BUFS 10
 #else
 #define LIBUVC_NUM_TRANSFER_BUFS 100
 #endif
@@ -284,7 +284,7 @@ typedef struct uvc_device_info {
  * limit at the original default unless a specific platform needs tuning.
  */
 #ifndef LIBUVC_PACKETS_PER_TRANSFER_MAX
-#define LIBUVC_PACKETS_PER_TRANSFER_MAX 32
+#define LIBUVC_PACKETS_PER_TRANSFER_MAX 16
 #endif
 
 #define LIBUVC_XFER_META_BUF_SIZE ( 4 * 1024 )

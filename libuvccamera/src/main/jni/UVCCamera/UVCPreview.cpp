@@ -56,6 +56,7 @@ UVCPreview::UVCPreview(uvc_device_handle_t *devh)
           previewFormat(WINDOW_FORMAT_RGBA_8888),
           mIsRunning(false),
           mIsCapturing(false),
+          mCaptureCallbackActive(false),
           captureQueu(NULL),
           mFrameCallbackObj(NULL),
           mFrameCallbackFunc(NULL),
@@ -236,10 +237,10 @@ int UVCPreview::setFrameCallback(JNIEnv *env, jobject frame_callback_obj, int pi
     {
         if (isRunning() && isCapturing()) {
             mIsCapturing = false;
-            if (mFrameCallbackObj) {
-                pthread_cond_signal(&capture_sync);
-                pthread_cond_wait(&capture_sync, &capture_mutex);    // wait finishing capturing
-            }
+            pthread_cond_broadcast(&capture_sync);
+        }
+        while (mCaptureCallbackActive) {
+            pthread_cond_wait(&capture_sync, &capture_mutex);
         }
         if (!env->IsSameObject(mFrameCallbackObj, frame_callback_obj)) {
             iframecallback_fields.onFrame = NULL;
@@ -391,15 +392,24 @@ int UVCPreview::stopPreview() {
     ENTER();
     bool b = isRunning();
     if (LIKELY(b)) {
+        // 必须在等待线程持有的同一把锁里清运行标志并 broadcast。
+        // 无锁 signal 会丢唤醒：预览线程已停在 cond_wait 后不再收到帧，
+        // pthread_join 不返回，调用方的 CameraHelper 线程就一直占着 CameraInternal 类锁。
+        pthread_mutex_lock(&preview_mutex);
         mIsRunning = false;
-        pthread_cond_signal(&preview_sync);
-        pthread_cond_signal(&capture_sync);
+        pthread_cond_broadcast(&preview_sync);
+        pthread_mutex_unlock(&preview_mutex);
+        pthread_mutex_lock(&capture_mutex);
+        pthread_cond_broadcast(&capture_sync);
+        pthread_mutex_unlock(&capture_mutex);
         if (capture_thread && pthread_join(capture_thread, NULL) != EXIT_SUCCESS) {
             LOGW("UVCPreview::terminate capture thread: pthread_join failed");
         }
+        capture_thread = 0;
         if (preview_thread && pthread_join(preview_thread, NULL) != EXIT_SUCCESS) {
             LOGW("UVCPreview::terminate preview thread: pthread_join failed");
         }
+        preview_thread = 0;
         clearDisplay();
     }
     clearPreviewFrame();
@@ -474,7 +484,7 @@ uvc_frame_t *UVCPreview::waitPreviewFrame() {
     uvc_frame_t *frame = NULL;
     pthread_mutex_lock(&preview_mutex);
     {
-        if (!previewFrames.size()) {
+        while (isRunning() && !previewFrames.size()) {
             pthread_cond_wait(&preview_sync, &preview_mutex);
         }
         if (LIKELY(isRunning() && previewFrames.size() > 0)) {
@@ -738,7 +748,7 @@ uvc_frame_t *UVCPreview::waitCaptureFrame() {
     uvc_frame_t *frame = NULL;
     pthread_mutex_lock(&capture_mutex);
     {
-        if (!captureQueu) {
+        while (isRunning() && !captureQueu) {
             pthread_cond_wait(&capture_sync, &capture_mutex);
         }
         if (LIKELY(isRunning() && captureQueu)) {
@@ -856,8 +866,15 @@ void UVCPreview::do_capture_callback(JNIEnv *env, uvc_frame_t *frame) {
 //    ENTER();
 
     if (LIKELY(frame)) {
+        pthread_mutex_lock(&capture_mutex);
+        mCaptureCallbackActive = true;
+        jmethodID onFrame = iframecallback_fields.onFrame;
+        jobject localCallback = (mFrameCallbackObj && onFrame)
+                                ? env->NewLocalRef(mFrameCallbackObj) : NULL;
+        pthread_mutex_unlock(&capture_mutex);
+
         uvc_frame_t *callback_frame = frame;
-        if (mFrameCallbackObj && iframecallback_fields.onFrame) {
+        if (localCallback && onFrame) {
             if (mFrameCallbackFunc) {
                 callback_frame = get_frame(callbackPixelBytes);
                 if (LIKELY(callback_frame)) {
@@ -874,12 +891,20 @@ void UVCPreview::do_capture_callback(JNIEnv *env, uvc_frame_t *frame) {
                 }
             }
             jobject buf = env->NewDirectByteBuffer(callback_frame->data, callbackPixelBytes);
-            env->CallVoidMethod(mFrameCallbackObj, iframecallback_fields.onFrame, buf);
-            env->ExceptionClear();
-            env->DeleteLocalRef(buf);
+            if (buf) {
+                env->CallVoidMethod(localCallback, onFrame, buf);
+                env->ExceptionClear();
+                env->DeleteLocalRef(buf);
+            }
         }
         SKIP:
+        env->DeleteLocalRef(localCallback);
         recycle_frame(callback_frame);
+
+        pthread_mutex_lock(&capture_mutex);
+        mCaptureCallbackActive = false;
+        pthread_cond_broadcast(&capture_sync);
+        pthread_mutex_unlock(&capture_mutex);
     }
 //    EXIT();
 }

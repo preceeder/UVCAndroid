@@ -288,10 +288,10 @@ final class CameraInternal implements ICameraInternal {
                 mUVCCamera = null;
                 closed = true;
             }
-
-            if (closed) {
-                processOnCameraClose();
-            }
+        }
+        // 回调里会打开另一路。类锁放掉后再通知，避免另一路 openCamera 卡在同一把锁上。
+        if (closed) {
+            processOnCameraClose();
         }
 
         if (mImageCapture != null) {
